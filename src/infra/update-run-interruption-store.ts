@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { runExistingOpenClawStateWriteTransaction } from "../state/openclaw-state-db-existing-write.js";
 import type { DB } from "../state/openclaw-state-db.generated.js";
+import { canRecoverLegacyTrialRun } from "../update/legacy-trial-record.js";
 import { safeParseJsonWithSchema } from "../utils/zod-parse.js";
 import { executeSqliteQueryTakeFirstSync, getNodeSqliteKysely } from "./kysely-sync.js";
 import { claimUpdateResultInTransaction } from "./update-result-claim.js";
@@ -18,6 +19,7 @@ import {
   hasStoredUpdateRecovery,
   readActiveUpdateRun,
   readLatestUpdateRun,
+  readUpdateRuns,
 } from "./update-run-read.kernel.js";
 import { finishUpdateRunRecord, type UpdateRunRecord } from "./update-run-record.js";
 import { upsertStep } from "./update-run-step-upsert.js";
@@ -88,15 +90,46 @@ export function persistInterruptedUpdateObservation(
         assertCurrent("commit");
         return { accepted: true, run, ...(updateResult ? { updateResult } : {}) };
       };
-      const current = readLatestUpdateRun(db);
-      const active = readActiveUpdateRun(db);
-      if (
-        !current ||
-        !isDeepStrictEqual(current, input.expected) ||
-        (active && active.runId !== current.runId) ||
-        hasStoredUpdateRecovery(db, current.runId)
-      ) {
-        return { accepted: false };
+      let current: UpdateRunRecord;
+      const legacyCandidate = input.legacyReady;
+      if (legacyCandidate) {
+        const matches = readUpdateRuns(db, { limit: 2, completedStep: legacyCandidate.step });
+        const [run] = matches;
+        const verification = input.verification;
+        if (
+          !run ||
+          matches.length !== 1 ||
+          !canRecoverLegacyTrialRun(run) ||
+          hasStoredUpdateRecovery(db, run.runId) ||
+          verification?.runningBuildId !== legacyCandidate.buildId ||
+          verification.runningVersion !== legacyCandidate.version ||
+          !verification.booted ||
+          !verification.serviceRunning ||
+          !verification.versionMatch ||
+          !verification.settled ||
+          !verification.coreReady
+        ) {
+          return { accepted: false };
+        }
+        if (
+          readUpdateRuns(db, { active: true, limit: 1, excludeRunId: run.runId }).length ||
+          recordedUpdateRunDrivers(run).some((driver) => inspectUpdateRunDriver(driver) !== "dead")
+        ) {
+          return { accepted: false, retry: true };
+        }
+        current = run;
+      } else {
+        const run = readLatestUpdateRun(db);
+        const active = readActiveUpdateRun(db);
+        if (
+          !run ||
+          !isDeepStrictEqual(run, input.expected) ||
+          (active && active.runId !== run.runId) ||
+          hasStoredUpdateRecovery(db, run.runId)
+        ) {
+          return { accepted: false };
+        }
+        current = run;
       }
       const previous = current.steps.find((step) => step.step === "reconcile:settle");
       const completingCleanup =
@@ -106,7 +139,7 @@ export function persistInterruptedUpdateObservation(
       const eligible = completingCleanup
         ? { ...current, steps: current.steps.filter((step) => step !== previous) }
         : current;
-      if (!canSettleInterruptedUpdate(eligible)) {
+      if (!legacyCandidate && !canSettleInterruptedUpdate(eligible)) {
         return { accepted: false };
       }
       const uncertain = input.cleanup === "pending" || input.cleanup === "unknown";
@@ -136,7 +169,7 @@ export function persistInterruptedUpdateObservation(
       if (!verification) {
         return accept(persistRun(db, current, options));
       }
-      const candidate = readInstalledUpdateCandidate(current);
+      const candidate = legacyCandidate ?? readInstalledUpdateCandidate(current);
       if (!candidate) {
         return { accepted: false };
       }
@@ -145,10 +178,16 @@ export function persistInterruptedUpdateObservation(
         current.phase = "verifying";
         current.finishedAtMs = null;
         for (const step of current.steps) {
-          if (step.step === "reconcile:abandoned") {
+          if (
+            step.step === "reconcile:abandoned" ||
+            (legacyCandidate && ["activating", "restarting", "verifying"].includes(step.step))
+          ) {
             step.status = "completed";
           }
         }
+      }
+      if (legacyCandidate) {
+        delete current.origin.nextAction;
       }
       recordUpdateRunVerificationRecord(current, verification);
       upsertStep(current, {
@@ -157,7 +196,10 @@ export function persistInterruptedUpdateObservation(
         endedAtMs: Date.now(),
         detail: `Updater exited before recording completion; installed and serving candidate build ${candidate.buildId} verified.`,
       });
-      finishUpdateRunRecord(current, { status: "succeeded", after: candidate });
+      finishUpdateRunRecord(current, {
+        status: "succeeded",
+        after: { version: candidate.version, buildId: candidate.buildId },
+      });
       const saved = persistRun(db, current, options);
       return accept(saved, claimUpdateResultInTransaction(db, saved));
     },
